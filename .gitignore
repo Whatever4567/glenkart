@@ -1,0 +1,5 @@
+build/
+tools/*.java.txt
+tools/_*.py
+*.class
+.DS_Store
