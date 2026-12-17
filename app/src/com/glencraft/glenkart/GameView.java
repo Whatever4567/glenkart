@@ -51,6 +51,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
   boolean[] boxAlive;
   int boxN;
   int trackTheme; // 0 dalmuir 1 lomond 2 clydebank
+  float[] propX, propY; int[] propKind; int propN;
   int skyR, skyG, skyB, grassR, grassG, grassB;
 
   // karts
@@ -333,6 +334,16 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
       if (cx >= 0 && cy >= 0 && cx < MAP && cy < MAP)
         mapPix[cy * MAP + cx] = (((k + r) & 1) == 0) ? 0xFF111111 : 0xFFEEEEEE;
     }
+    // subtle tarmac grain
+    for (int y = 0; y < MAP; y++) for (int x = 0; x < MAP; x++) {
+      int col = mapPix[y * MAP + x];
+      if ((col & 0xFFFFFF) == 0x3A3A40) {
+        int n = ((x * 7 + y * 13 + (x * y) % 5) % 9) - 4;
+        int r = clamp(((col >> 16) & 255) + n, 0, 255), g = clamp(((col >> 8) & 255) + n, 0, 255), b = clamp((col & 255) + n, 0, 255);
+        mapPix[y * MAP + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+      }
+    }
+    buildProps();
     mapBmp.setPixels(mapPix, 0, MAP, 0, 0, MAP, MAP);
   }
 
@@ -374,6 +385,27 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
   }
 
   /* ---------------- race setup ---------------- */
+
+  void buildProps() {
+    int want = pathN / 2;
+    propX = new float[want]; propY = new float[want]; propKind = new int[want];
+    propN = 0;
+    for (int i = 1; i < pathN && propN < want; i += 2) {
+      float ax = pathX[i], ay = pathY[i];
+      float bx = pathX[(i + 1) % pathN], by = pathY[(i + 1) % pathN];
+      float ang = (float) Math.atan2(by - ay, bx - ax);
+      float nx = -(float) Math.sin(ang), ny = (float) Math.cos(ang);
+      float side = ((i / 2) & 1) == 0 ? 1f : -1f;
+      float off = 0.115f;
+      propX[propN] = ax + nx * side * off; propY[propN] = ay + ny * side * off;
+      int m = (i / 2) % 3;
+      if (trackTheme == 1) propKind[propN] = m == 2 ? 2 : 0;
+      else if (trackTheme == 0) propKind[propN] = m == 0 ? 1 : (m == 1 ? 2 : 0);
+      else propKind[propN] = m == 1 ? 0 : (m == 0 ? 1 : 2);
+      propN++;
+    }
+  }
+
   void startSelect() { screen = 1; layoutButtons(); audio.beep(520, 80, 0.12f); }
 
   void startCountdown() {
@@ -389,7 +421,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
       karts[i] = k;
       int grid = (i + pathN - 2 - i) % pathN;
       // start just behind start line, staggered
-      int idx = (pathN - 1 - i) % pathN;
+      int idx = (pathN - 6 + i) % pathN; // player starts at the back of the grid
       k.x = pathX[idx]; k.y = pathY[idx];
       float ang = (float) Math.atan2(pathY[(idx + 1) % pathN] - k.y, pathX[(idx + 1) % pathN] - k.x);
       k.a = ang;
@@ -467,6 +499,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
       if (k.stun > 0) { k.stun -= dt; k.speed *= 0.9f; continue; }
 
       float steer = k.ai ? aiSteer(k) : steerIn;
+      k.steer += (steer - k.steer) * Math.min(1f, dt * 8f);
       boolean kDrift = k.ai ? aiDrift(k, steer) : drift;
       float kGas = k.ai ? 1f : gas;
       if (k.ai && rng.nextFloat() < 0.002f && k.item >= 0) useItem(k);
@@ -630,206 +663,541 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
   }
 
-  /* ---------------- Mode-7 render ---------------- */
-  public void renderFrame(Canvas c) {
-    c.drawColor(Color.rgb(skyR > 0 ? skyR : 30, skyG > 0 ? skyG : 40, skyB > 0 ? skyB : 60));
-    if (screen == 0) { drawTitle(c); return; }
-    if (screen == 1) { drawSelect(c); return; }
-    if (mapBmp == null) return;
 
-    // sky gradient
-    for (int y = 0; y < vh / 2; y++) {
-      float t = y / (float) (vh / 2);
-      paint.setColor(Color.rgb(
-          (int) (skyR * (1 - t * 0.25f)),
-          (int) (skyG * (1 - t * 0.15f)),
-          (int) (skyB)));
-      c.drawRect(0, y, vw, y + 1, paint);
+  /* ---------------- Mode-7 render (camera behind the player kart) ---------------- */
+  static final float CAM_BACK = 0.034f;
+  Bitmap frameBmp;
+  int[] framePix;
+  int frameW, frameH;
+  float camX, camY, camA, camCos, camSin, horizonY, focalPx, viewK;
+
+  void ensureFrame() {
+    if (frameBmp == null || frameW != vw || frameH != vh) {
+      frameW = vw; frameH = vh;
+      framePix = new int[vw * vh];
+      frameBmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888);
     }
-    drawSkyline(c);
+  }
 
-    // Mode-7 ground
-    float camX = player.x, camY = player.y, camA = player.a;
-    float fovPunch = player.turbo > 0 ? 1.08f : 1f;
-    int horizon = vh / 2;
-    float near = 0.012f, far = 0.55f * fovPunch;
+  void setupCamera() {
+    camA = player.a;
+    camCos = (float) Math.cos(camA); camSin = (float) Math.sin(camA);
+    camX = player.x - camCos * CAM_BACK;
+    camY = player.y - camSin * CAM_BACK;
+    horizonY = vh * 0.36f;
+    // Vertical: player ground contact lands at 78% of screen height.
+    focalPx = (vh * 0.78f - horizonY) * CAM_BACK;
+    if (player.turbo > 0) focalPx *= 0.96f;
+    // Horizontal zoom independent so the road fills the foreground.
+    viewK = CAM_BACK * vw * 3.2f;
+  }
 
-    // scanline Mode-7 into a buffer strip approach
-    for (int sy = horizon; sy < vh; sy++) {
-      float row = (sy - horizon + 1) / (float) (vh - horizon);
-      float z = near / Math.max(0.001f, row); // perspective distance
-      // actually classic: distance grows as we go down
-      float dist = lerp(0.02f, far, row * row);
-      float sampleW = dist * 1.15f * fovPunch;
-      float ca = (float) Math.cos(camA), sa = (float) Math.sin(camA);
-      // left and right world points
-      float lx = camX + ca * dist - sa * sampleW;
-      float ly = camY + sa * dist + ca * sampleW;
-      float rx = camX + ca * dist + sa * sampleW;
-      float ry = camY + sa * dist - ca * sampleW;
-      // sample across the scanline (step for speed)
-      int step = Math.max(1, vw / 320);
-      for (int sx = 0; sx < vw; sx += step) {
-        float u = sx / (float) (vw - 1);
-        float wx = lx + (rx - lx) * u;
-        float wy = ly + (ry - ly) * u;
-        // wrap
-        wx = wx - (float) Math.floor(wx);
-        wy = wy - (float) Math.floor(wy);
-        int mx = Math.min(MAP - 1, Math.max(0, (int) (wx * MAP)));
-        int my = Math.min(MAP - 1, Math.max(0, (int) (wy * MAP)));
-        int col = mapPix[my * MAP + mx];
-        paint.setColor(col);
-        c.drawRect(sx, sy, sx + step, sy + 1, paint);
+  // returns {sx, sy, fwd} or null if behind camera / too far
+  float[] projectW(float x, float y) {
+    float dx = x - camX, dy = y - camY;
+    if (dx > 0.5f) dx -= 1f; if (dx < -0.5f) dx += 1f;
+    if (dy > 0.5f) dy -= 1f; if (dy < -0.5f) dy += 1f;
+    float fwd = dx * camCos + dy * camSin;
+    float side = -dx * camSin + dy * camCos;
+    if (fwd < 0.006f || fwd > 1.6f) return null;
+    float sx = vw * 0.5f + side * viewK / fwd;
+    float sy = horizonY + focalPx / fwd;
+    return new float[]{sx, sy, fwd};
+  }
+
+  void renderGround() {
+    int hz = (int) horizonY;
+    // sky gradient
+    for (int y = 0; y < hz; y++) {
+      float t = y / (float) Math.max(1, hz);
+      int r = (int) lerp(skyR * 0.55f, skyR, t);
+      int g = (int) lerp(skyG * 0.70f, Math.min(255, skyG + 25), t);
+      int b = (int) lerp(Math.min(255, skyB * 0.92f), Math.min(255, skyB + 18), t);
+      int col = 0xFF000000 | (r << 16) | (g << 8) | b;
+      int row = y * vw;
+      for (int x = 0; x < vw; x++) framePix[row + x] = col;
+    }
+    float half = vw * 0.5f;
+    for (int sy = hz; sy < vh; sy++) {
+      float dyv = sy - horizonY + 0.5f;
+      float dist = focalPx / dyv;
+      float span = dist / viewK; // world units per screen pixel
+      float fx = camX + camCos * dist, fy = camY + camSin * dist;
+      // screen right = (-sin, cos)
+      float rx = -camSin * span, ry = camCos * span;
+      float wx = fx - rx * half, wy = fy - ry * half;
+      int row = sy * vw;
+      for (int sx = 0; sx < vw; sx++) {
+        float u = wx - (float) Math.floor(wx);
+        float v = wy - (float) Math.floor(wy);
+        int mx = (int) (u * MAP), my = (int) (v * MAP);
+        if (mx >= MAP) mx = MAP - 1; if (my >= MAP) my = MAP - 1;
+        framePix[row + sx] = mapPix[my * MAP + mx];
+        wx += rx; wy += ry;
       }
     }
+    frameBmp.setPixels(framePix, 0, vw, 0, 0, vw, vh);
+  }
 
-    // depth-sorted karts + boxes as billboards
+  public void renderFrame(Canvas c) {
+    if (screen == 0) { drawTitle(c); return; }
+    if (screen == 1) { drawSelect(c); return; }
+    if (mapBmp == null || player == null) { c.drawColor(0xFF0A1020); return; }
+
+    ensureFrame();
+    setupCamera();
+    renderGround();
+    c.drawBitmap(frameBmp, 0, 0, null);
+    drawSkyline(c);
+
     ArrayList<float[]> sprites = new ArrayList<>();
     for (int i = 0; i < 6; i++) {
       Kart k = karts[i];
-      float[] p = project(k.x, k.y, camX, camY, camA, horizon, far, fovPunch);
-      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], i, 0}); // 0=kart
+      float[] p = projectW(k.x, k.y);
+      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], i, 0});
     }
     for (int b = 0; b < boxN; b++) if (boxAlive[b]) {
-      float[] p = project(boxX[b], boxY[b], camX, camY, camA, horizon, far, fovPunch);
+      float[] p = projectW(boxX[b], boxY[b]);
       if (p != null) sprites.add(new float[]{p[0], p[1], p[2], b, 1});
     }
     for (float[] h : thistles) {
-      float[] p = project(h[0], h[1], camX, camY, camA, horizon, far, fovPunch);
-      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], -1, 2});
+      float[] p = projectW(h[0], h[1]);
+      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], 0, 2});
     }
     for (float[] s : stones) {
-      float[] p = project(s[0], s[1], camX, camY, camA, horizon, far, fovPunch);
-      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], -2, 3});
+      float[] p = projectW(s[0], s[1]);
+      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], 0, 3});
     }
-    sprites.sort((a, b2) -> Float.compare(b2[2], a[2])); // far to near? near last = draw last
-    // draw far first (larger z dist first)
-    for (int i = sprites.size() - 1; i >= 0; i--) {
-      float[] s = sprites.get(i);
-      if (s[4] == 0) drawKartBillboard(c, karts[(int) s[3]], s[0], s[1], s[2]);
-      else if (s[4] == 1) drawBox(c, s[0], s[1], s[2]);
-      else if (s[4] == 2) drawThistle(c, s[0], s[1], s[2]);
-      else drawStone(c, s[0], s[1], s[2]);
+    for (int i = 0; i < propN; i++) {
+      float[] p = projectW(propX[i], propY[i]);
+      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], i, 4});
+    }
+    {
+      float[] p = projectW(pathX[0], pathY[0]);
+      if (p != null) sprites.add(new float[]{p[0], p[1], p[2], 0, 5});
+    }
+    // far first
+    sprites.sort((a, b2) -> Float.compare(b2[2], a[2]));
+    for (float[] s : sprites) {
+      int kind = (int) s[4];
+      if (kind == 0) drawKart(c, karts[(int) s[3]], s[0], s[1], s[2]);
+      else if (kind == 1) drawBox(c, s[0], s[1], s[2]);
+      else if (kind == 2) drawThistle(c, s[0], s[1], s[2]);
+      else if (kind == 3) drawStone(c, s[0], s[1], s[2]);
+      else if (kind == 4) drawProp(c, (int) s[3], s[0], s[1], s[2]);
+      else drawGantry(c, s[0], s[1], s[2]);
     }
 
     if (screen == 2) drawCountdown(c);
     if (screen == 3 || screen == 2) { drawHud(c); drawTouch(c); }
-    if (screen == 4) drawFinish(c);
+    if (screen == 4) { drawHud(c); drawFinish(c); }
   }
 
   float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
-  float[] project(float x, float y, float cx, float cy, float ca, int horizon, float far, float fov) {
-    float dx = x - cx, dy = y - cy;
-    // wrap shortest
-    if (dx > 0.5f) dx -= 1f; if (dx < -0.5f) dx += 1f;
-    if (dy > 0.5f) dy -= 1f; if (dy < -0.5f) dy += 1f;
-    float cos = (float) Math.cos(ca), sin = (float) Math.sin(ca);
-    float fwd = dx * cos + dy * sin;
-    float side = -dx * sin + dy * cos;
-    if (fwd < 0.02f || fwd > far * 1.2f) return null;
-    float scale = (0.18f / fwd) * fov;
-    float sx = vw * 0.5f + side * scale * vw * 1.4f;
-    float sy = horizon + (fwd / far) * (vh - horizon) * 0.92f;
-    // better: perspective
-    sy = horizon + (0.02f / fwd) * (vh * 0.55f);
-    if (sy < horizon - 5 || sy > vh + 40) return null;
-    return new float[]{sx, sy, fwd};
-  }
+  float spriteScale(float fwd) { return viewK / Math.max(0.004f, fwd); }
 
   void drawSkyline(Canvas c) {
     paint.setStyle(Paint.Style.FILL);
-    int base = vh / 2;
-    if (trackTheme == 0) { // Dalmuir towers
-      int[] xs = {vw/8, vw/5, vw*3/10, vw/2, vw*2/3, vw*4/5};
-      for (int i = 0; i < xs.length; i++) {
-        int h = 70 + (i * 17) % 40;
-        paint.setColor(0xFF6A7A8A); c.drawRect(xs[i], base - h, xs[i] + 34, base, paint);
-        paint.setColor(0xFF8A5A40); c.drawRect(xs[i], base - 14, xs[i] + 34, base, paint); // brick base
-        paint.setColor(0xFFCFE8FF);
-        for (int row = 0; row < 6; row++) for (int col = 0; col < 3; col++) {
-          c.drawRect(xs[i] + 6 + col * 9, base - h + 8 + row * 10, xs[i] + 12 + col * 9, base - h + 14 + row * 10, paint);
+    int base = (int) horizonY + 1;
+    if (horizonY < 1f) { base = vh / 2; }
+    float u = vh / 540f;
+    // parallax shift with heading
+    float shift = -camA / (float) (Math.PI * 2) * vw * 1.5f;
+    shift = shift % vw; if (shift > 0) shift -= vw;
+
+    // cube clouds
+    long tm = SystemClock.uptimeMillis();
+    for (int i = 0; i < 6; i++) {
+      float x = ((tm / 60f + i * 230) % (vw + 160)) - 80;
+      float y = 18 + (i * 29) % Math.max(20, (int) (base * 0.45f));
+      float s = (14 + (i % 3) * 6) * u;
+      paint.setColor(0x66FFFFFF); c.drawRect(x + 3, y + 3, x + s * 3 + 3, y + s + 3, paint);
+      paint.setColor(0xF2FFFFFF); c.drawRect(x, y, x + s * 3, y + s, paint);
+      paint.setColor(0xFFFFFFFF); c.drawRect(x + s * 0.8f, y - s * 0.6f, x + s * 2.1f, y, paint);
+      paint.setColor(0xFFDCE8F4); c.drawRect(x, y + s * 0.75f, x + s * 3, y + s, paint);
+    }
+
+    for (int rep = 0; rep < 2; rep++) {
+      float ox = shift + rep * vw;
+      c.save(); c.translate(ox, 0);
+      if (trackTheme == 0) { // Dalmuir towers
+        // distant hills behind
+        paint.setColor(0xFF7E9A78);
+        Path hills = new Path(); hills.moveTo(0, base);
+        for (int i = 0; i <= 8; i++) hills.lineTo(i * vw / 8f, base - (18 + (i * 37) % 26) * u);
+        hills.lineTo(vw, base); hills.close(); c.drawPath(hills, paint);
+        float[] xs = {0.04f, 0.17f, 0.30f, 0.47f, 0.63f, 0.80f, 0.93f};
+        for (int i = 0; i < xs.length; i++) {
+          float x = xs[i] * vw, w = 30 * u;
+          float h = (64 + (i * 19) % 38) * u;
+          paint.setColor(0xFF8C98A4); c.drawRect(x, base - h, x + w, base, paint);
+          paint.setColor(0xFF6E7A86); c.drawRect(x + w * 0.78f, base - h, x + w, base, paint);
+          paint.setColor(0xFF9A4E36); c.drawRect(x - 2 * u, base - 14 * u, x + w + 2 * u, base, paint); // brick base
+          paint.setColor(0xFFB5654A);
+          for (int by = 0; by < 3; by++) c.drawRect(x - 2 * u, base - (12 - by * 4) * u, x + w + 2 * u, base - (11 - by * 4) * u, paint);
+          for (int row = 0; row < 12; row++) {
+            float wy = base - h + (6 + row * 4.6f) * u;
+            if (wy > base - 18 * u) break;
+            for (int col = 0; col < 3; col++) {
+              boolean lit = ((i * 7 + row * 3 + col) % 4) == 0;
+              paint.setColor(lit ? 0xFFFFE39A : 0xFFCFE8FF);
+              float wx = x + (4 + col * 8) * u;
+              c.drawRect(wx, wy, wx + 5 * u, wy + 2.6f * u, paint);
+            }
+          }
+        }
+        // town blocks
+        paint.setColor(0xFF7A6A60);
+        for (int i = 0; i < 10; i++) c.drawRect(i * vw / 10f + 40 * u, base - 12 * u, i * vw / 10f + 70 * u, base, paint);
+      } else if (trackTheme == 1) { // Highland hills
+        paint.setColor(0xFF5E7C8C);
+        Path m = new Path(); m.moveTo(-20, base); m.lineTo(vw * 0.22f, base - 120 * u); m.lineTo(vw * 0.46f, base); m.close(); c.drawPath(m, paint);
+        m = new Path(); m.moveTo(vw * 0.35f, base); m.lineTo(vw * 0.62f, base - 150 * u); m.lineTo(vw * 0.95f, base); m.close(); c.drawPath(m, paint);
+        paint.setColor(0xFFE8F0F8);
+        m = new Path(); m.moveTo(vw * 0.62f, base - 150 * u); m.lineTo(vw * 0.56f, base - 118 * u); m.lineTo(vw * 0.66f, base - 124 * u); m.close(); c.drawPath(m, paint);
+        paint.setColor(0xFF3F6A50);
+        m = new Path(); m.moveTo(0, base); m.lineTo(vw * 0.3f, base - 60 * u); m.lineTo(vw * 0.6f, base); m.close(); c.drawPath(m, paint);
+        paint.setColor(0xFF2E6E9E); c.drawRect(0, base - 8 * u, vw, base, paint);
+        paint.setColor(0x88DFF4FF);
+        for (int i = 0; i < 12; i++) c.drawRect(i * vw / 12f, base - (6 - (i % 2) * 3) * u, i * vw / 12f + 26 * u, base - (5 - (i % 2) * 3) * u, paint);
+      } else { // shipyard cranes
+        paint.setColor(0xFF5A6670);
+        for (int i = 0; i < 8; i++) c.drawRect(i * vw / 8f, base - (16 + (i % 3) * 8) * u, i * vw / 8f + vw / 12f, base, paint);
+        paint.setStrokeWidth(4 * u); paint.setColor(0xFFE0B040); paint.setStyle(Paint.Style.STROKE);
+        for (int i = 0; i < 4; i++) {
+          float x = vw * (0.12f + i * 0.25f);
+          c.drawLine(x, base, x, base - 110 * u, paint);
+          c.drawLine(x - 30 * u, base - 104 * u, x + 70 * u, base - 104 * u, paint);
+          c.drawLine(x + 55 * u, base - 104 * u, x + 55 * u, base - 70 * u, paint);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFF2A3E50); c.drawRect(0, base - 6 * u, vw, base, paint);
+      }
+      c.restore();
+    }
+    // horizon haze line
+    paint.setColor(0x33000000); c.drawRect(0, base - 1, vw, base + 1, paint);
+  }
+
+  int driverKind(Kart k) {
+    String n = k.name == null ? "" : k.name;
+    if (n.startsWith("Frankie")) return 0;
+    if (n.startsWith("Highland")) return 1;
+    if (n.startsWith("Loch")) return 2;
+    return 3;
+  }
+
+  void rect(Canvas c, float x0, float y0, float x1, float y1, int col) {
+    paint.setStyle(Paint.Style.FILL); paint.setColor(col);
+    c.drawRect(x0, y0, x1, y1, paint);
+  }
+
+  /* Rear-view blocky kart + driver. Ground contact at (sx, sy). */
+  void drawKart(Canvas c, Kart k, float sx, float sy, float fwd) {
+    float s = spriteScale(fwd) * 0.020f; // half kart width in px
+    if (s < 2f) return;
+    if (s > vw * 0.25f) s = vw * 0.25f;
+    int kind = driverKind(k);
+    long tm = SystemClock.uptimeMillis();
+    float bounce = (float) Math.sin(tm / 70.0 + k.x * 300) * s * 0.025f * clamp(Math.abs(k.speed) / 0.15f, 0f, 1f);
+    float lean = clamp(k.steer, -1f, 1f);
+    if (k.drift > 0.05f) lean *= 1.3f;
+    lean = clamp(lean, -1f, 1f);
+
+    c.save();
+    c.translate(sx, sy);
+
+    // soft grounded shadow
+    paint.setColor(0x33000000); c.drawOval(new RectF(-s * 1.35f, -s * 0.22f, s * 1.35f, s * 0.26f), paint);
+    paint.setColor(0x55000000); c.drawOval(new RectF(-s * 1.15f, -s * 0.16f, s * 1.15f, s * 0.18f), paint);
+
+    c.translate(0, bounce);
+    // drift slide: body turns slightly
+    c.rotate(lean * 4f);
+
+    // rear wheels (chunky), front wheels peeking out, turn with steering
+    float wTurn = lean * s * 0.08f;
+    float[] wx = {-s * 1.02f, s * 1.02f};
+    for (int i = 0; i < 2; i++) {
+      float x = wx[i];
+      rect(c, x - s * 0.22f + wTurn * 0.3f, -s * 0.62f, x + s * 0.22f + wTurn * 0.3f, -s * 0.02f, 0xFF15151A);
+      rect(c, x - s * 0.10f + wTurn * 0.3f, -s * 0.46f, x + s * 0.10f + wTurn * 0.3f, -s * 0.18f, 0xFFB8BEC8);
+      rect(c, x - s * 0.04f + wTurn * 0.3f, -s * 0.38f, x + s * 0.04f + wTurn * 0.3f, -s * 0.26f, 0xFF5A606A);
+      // tread marks
+      rect(c, x - s * 0.22f, -s * 0.56f, x + s * 0.22f, -s * 0.52f, 0xFF2A2A30);
+      rect(c, x - s * 0.22f, -s * 0.12f, x + s * 0.22f, -s * 0.08f, 0xFF2A2A30);
+    }
+    // front wheels smaller, turned
+    for (int i = 0; i < 2; i++) {
+      float x = wx[i] * 0.92f + wTurn * 1.6f;
+      rect(c, x - s * 0.12f, -s * 0.70f, x + s * 0.12f, -s * 0.40f, 0xFF15151A);
+    }
+
+    // drift sparks
+    if (k.spark > 0) {
+      int sc = k.spark == 1 ? 0xFF4AB4FF : 0xFFFF9A2A;
+      int sc2 = k.spark == 1 ? 0xFFD8F0FF : 0xFFFFE08A;
+      for (int i = 0; i < 2; i++) {
+        float x = wx[i] * 1.05f;
+        for (int j = 0; j < 4; j++) {
+          float ph = ((tm / 40f) + j * 1.7f + i) % 4f;
+          float px = x + (i == 0 ? -1 : 1) * ph * s * 0.12f - lean * s * 0.2f;
+          float py = -s * 0.05f - (j % 2) * s * 0.08f - ph * s * 0.03f;
+          float r = s * (0.10f - ph * 0.015f);
+          paint.setColor((j & 1) == 0 ? sc : sc2);
+          c.drawRect(px - r, py - r, px + r, py + r, paint);
         }
       }
-    } else if (trackTheme == 1) { // mountains + pines
-      paint.setColor(0xFF3A5548);
-      Path m = new Path(); m.moveTo(0, base); m.lineTo(vw*0.2f, base-90); m.lineTo(vw*0.4f, base); m.close(); c.drawPath(m, paint);
-      m = new Path(); m.moveTo(vw*0.3f, base); m.lineTo(vw*0.55f, base-120); m.lineTo(vw*0.8f, base); m.close(); c.drawPath(m, paint);
-      paint.setColor(0xFF1A4A28);
-      for (int i = 0; i < 18; i++) {
-        float x = i * vw / 18f + 10;
-        Path t = new Path(); t.moveTo(x, base - 28); t.lineTo(x - 8, base); t.lineTo(x + 8, base); t.close(); c.drawPath(t, paint);
-      }
-      // loch shimmer band
-      paint.setColor(0x6630A0D0); c.drawRect(0, base - 6, vw, base, paint);
-    } else { // shipyard cranes
-      paint.setColor(0xFF4A5560); c.drawRect(0, base - 20, vw, base, paint);
-      paint.setStrokeWidth(4); paint.setColor(0xFFC8A050); paint.setStyle(Paint.Style.STROKE);
+    }
+
+    int body = k.color, acc = k.accent;
+    if (kind == 2) { body = 0xFF178A55; acc = 0xFF8CFFC0; }
+    if (kind == 3) { body = 0xFFC9A030; acc = 0xFFD8DEE8; }
+
+    // side pods
+    rect(c, -s * 0.95f, -s * 0.50f, -s * 0.55f, -s * 0.12f, shade(body, 0.75f));
+    rect(c, s * 0.55f, -s * 0.50f, s * 0.95f, -s * 0.12f, shade(body, 0.75f));
+    rect(c, -s * 0.95f, -s * 0.50f, -s * 0.55f, -s * 0.44f, acc);
+    rect(c, s * 0.55f, -s * 0.50f, s * 0.95f, -s * 0.44f, acc);
+
+    // tapered chassis: rear wide, nose narrower (top)
+    Path ch = new Path();
+    ch.moveTo(-s * 0.78f, -s * 0.10f);
+    ch.lineTo(s * 0.78f, -s * 0.10f);
+    ch.lineTo(s * 0.66f, -s * 0.62f);
+    ch.lineTo(s * 0.40f, -s * 0.86f);
+    ch.lineTo(-s * 0.40f, -s * 0.86f);
+    ch.lineTo(-s * 0.66f, -s * 0.62f);
+    ch.close();
+    paint.setColor(body); c.drawPath(ch, paint);
+    // shading on right side
+    Path sh = new Path();
+    sh.moveTo(s * 0.40f, -s * 0.10f); sh.lineTo(s * 0.78f, -s * 0.10f);
+    sh.lineTo(s * 0.66f, -s * 0.62f); sh.lineTo(s * 0.40f, -s * 0.86f); sh.close();
+    paint.setColor(shade(body, 0.8f)); c.drawPath(sh, paint);
+
+    // racing stripe / tartan
+    if (kind == 1) {
+      rect(c, -s * 0.20f, -s * 0.62f, s * 0.20f, -s * 0.10f, 0xFF143D24);
+      rect(c, -s * 0.04f, -s * 0.62f, s * 0.04f, -s * 0.10f, 0xFFC43C3C);
+      rect(c, -s * 0.20f, -s * 0.40f, s * 0.20f, -s * 0.34f, 0xFFC43C3C);
+    } else if (kind == 2) {
       for (int i = 0; i < 4; i++) {
-        float x = vw * (0.15f + i * 0.22f);
-        c.drawLine(x, base, x, base - 100, paint);
-        c.drawLine(x, base - 95, x + 60, base - 70, paint);
+        float yy = -s * (0.20f + i * 0.12f);
+        paint.setColor(0xFF8CFFC0);
+        Path sp = new Path(); sp.moveTo(-s * 0.08f, yy); sp.lineTo(0, yy - s * 0.10f); sp.lineTo(s * 0.08f, yy); sp.close();
+        c.drawPath(sp, paint);
       }
+    } else {
+      rect(c, -s * 0.09f, -s * 0.80f, s * 0.09f, -s * 0.10f, kind == 3 ? 0xFF3A4048 : 0xFFE8ECF2);
+    }
+    // rear bumper
+    rect(c, -s * 0.80f, -s * 0.16f, s * 0.80f, -s * 0.08f, 0xFF2A2E36);
+    // tail lights
+    rect(c, -s * 0.72f, -s * 0.34f, -s * 0.52f, -s * 0.24f, 0xFFFF3030);
+    rect(c, s * 0.52f, -s * 0.34f, s * 0.72f, -s * 0.24f, 0xFFFF3030);
+
+    // twin exhausts + turbo flame
+    rect(c, -s * 0.40f, -s * 0.12f, -s * 0.26f, s * 0.02f, 0xFF9AA0AA);
+    rect(c, s * 0.26f, -s * 0.12f, s * 0.40f, s * 0.02f, 0xFF9AA0AA);
+    if (k.turbo > 0) {
+      float fl = s * (0.35f + 0.15f * (float) Math.sin(tm / 30.0));
+      for (int i = 0; i < 2; i++) {
+        float x = i == 0 ? -s * 0.33f : s * 0.33f;
+        paint.setColor(0xFFFF7A1A);
+        Path f = new Path(); f.moveTo(x - s * 0.10f, 0); f.lineTo(x, fl); f.lineTo(x + s * 0.10f, 0); f.close(); c.drawPath(f, paint);
+        paint.setColor(0xFF5AC8FF);
+        Path f2 = new Path(); f2.moveTo(x - s * 0.05f, 0); f2.lineTo(x, fl * 0.55f); f2.lineTo(x + s * 0.05f, 0); f2.close(); c.drawPath(f2, paint);
+      }
+    }
+
+    // rear wing / spoiler
+    rect(c, -s * 0.62f, -s * 0.92f, -s * 0.52f, -s * 0.56f, 0xFF20242C);
+    rect(c, s * 0.52f, -s * 0.92f, s * 0.62f, -s * 0.56f, 0xFF20242C);
+    rect(c, -s * 0.92f, -s * 1.02f, s * 0.92f, -s * 0.88f, shade(body, 0.7f));
+    rect(c, -s * 0.92f, -s * 1.02f, s * 0.92f, -s * 0.98f, acc);
+    rect(c, -s * 0.98f, -s * 1.08f, -s * 0.88f, -s * 0.84f, 0xFF20242C);
+    rect(c, s * 0.88f, -s * 1.08f, s * 0.98f, -s * 0.84f, 0xFF20242C);
+
+    // driver, leans into turns
+    c.save();
+    c.translate(lean * s * 0.12f, 0);
+    c.rotate(lean * 9f);
+    drawDriver(c, kind, s);
+    c.restore();
+
+    if (k.shield > 0) {
+      paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Math.max(2f, s * 0.06f));
+      paint.setColor(0xCCB070FF);
+      c.drawOval(new RectF(-s * 1.35f, -s * 2.3f, s * 1.35f, s * 0.25f), paint);
       paint.setStyle(Paint.Style.FILL);
     }
-    // clouds
-    paint.setColor(0x55FFFFFF);
-    for (int i = 0; i < 5; i++) {
-      float x = ((SystemClock.uptimeMillis() / 40 + i * 200) % (vw + 120)) - 60;
-      c.drawCircle(x, 40 + i * 13, 22, paint);
-      c.drawCircle(x + 20, 44 + i * 13, 16, paint);
+    if (k.stun > 0) {
+      paint.setColor(0xFFFFE04A);
+      float a0 = tm / 90f;
+      for (int i = 0; i < 3; i++) {
+        float a = a0 + i * 2.1f;
+        float x = (float) Math.cos(a) * s * 0.5f, y = -s * 2.25f + (float) Math.sin(a) * s * 0.12f;
+        c.drawRect(x - s * 0.07f, y - s * 0.07f, x + s * 0.07f, y + s * 0.07f, paint);
+      }
+    }
+    c.restore();
+  }
+
+  void drawDriver(Canvas c, int kind, float s) {
+    if (kind == 2) { // Loch Nessie: emerald blocky dragon torso, long neck, head, dorsal spikes
+      rect(c, -s * 0.34f, -s * 1.25f, s * 0.34f, -s * 0.80f, 0xFF178A55);
+      rect(c, -s * 0.16f, -s * 1.75f, s * 0.16f, -s * 1.20f, 0xFF1FA566);
+      rect(c, -s * 0.30f, -s * 2.02f, s * 0.30f, -s * 1.70f, 0xFF22B070);
+      rect(c, -s * 0.22f, -s * 1.92f, -s * 0.10f, -s * 1.82f, 0xFFFFF04A);
+      rect(c, s * 0.10f, -s * 1.92f, s * 0.22f, -s * 1.82f, 0xFFFFF04A);
+      for (int i = 0; i < 3; i++) {
+        float yy = -s * (1.30f + i * 0.16f);
+        paint.setColor(0xFFB8FFD8);
+        Path sp = new Path(); sp.moveTo(s * 0.16f, yy); sp.lineTo(s * 0.34f, yy - s * 0.08f); sp.lineTo(s * 0.16f, yy - s * 0.14f); sp.close();
+        c.drawPath(sp, paint);
+      }
+      return;
+    }
+    // torso
+    int torso = kind == 0 ? 0xFF14141C : kind == 1 ? 0xFF2E6B3E : 0xFFB9C0CA;
+    rect(c, -s * 0.36f, -s * 1.32f, s * 0.36f, -s * 0.82f, torso);
+    if (kind == 0) { // black suit: white shirt + narrow tie
+      rect(c, -s * 0.10f, -s * 1.32f, s * 0.10f, -s * 1.02f, 0xFFF2F2F2);
+      rect(c, -s * 0.03f, -s * 1.28f, s * 0.03f, -s * 1.04f, 0xFF101018);
+      rect(c, -s * 0.36f, -s * 1.32f, -s * 0.14f, -s * 1.26f, 0xFF2A2A36);
+      rect(c, s * 0.14f, -s * 1.32f, s * 0.36f, -s * 1.26f, 0xFF2A2A36);
+    } else if (kind == 1) { // tartan
+      rect(c, -s * 0.36f, -s * 1.14f, s * 0.36f, -s * 1.08f, 0xFFC43C3C);
+      rect(c, -s * 0.06f, -s * 1.32f, s * 0.06f, -s * 0.82f, 0xFFC43C3C);
+      rect(c, -s * 0.36f, -s * 0.96f, s * 0.36f, -s * 0.92f, 0xFFE8D070);
+    } else { // Clyde Bot panel
+      rect(c, -s * 0.20f, -s * 1.22f, s * 0.20f, -s * 0.96f, 0xFFD9A828);
+      rect(c, -s * 0.05f, -s * 1.14f, s * 0.05f, -s * 1.04f, 0xFF40FF90);
+    }
+    // arms to wheel
+    rect(c, -s * 0.52f, -s * 1.26f, -s * 0.36f, -s * 0.96f, torso);
+    rect(c, s * 0.36f, -s * 1.26f, s * 0.52f, -s * 0.96f, torso);
+
+    if (kind == 3) { // robot head
+      rect(c, -s * 0.28f, -s * 1.84f, s * 0.28f, -s * 1.34f, 0xFFC9A030);
+      rect(c, -s * 0.22f, -s * 1.74f, s * 0.22f, -s * 1.56f, 0xFF1A2230);
+      rect(c, -s * 0.16f, -s * 1.70f, -s * 0.06f, -s * 1.60f, 0xFF40E0FF);
+      rect(c, s * 0.06f, -s * 1.70f, s * 0.16f, -s * 1.60f, 0xFF40E0FF);
+      rect(c, -s * 0.03f, -s * 2.02f, s * 0.03f, -s * 1.84f, 0xFF8A9098);
+      rect(c, -s * 0.08f, -s * 2.10f, s * 0.08f, -s * 2.00f, 0xFFFF4040);
+      return;
+    }
+    // head
+    int skin = kind == 0 ? 0xFFE0B08A : 0xFFF0C8A0;
+    rect(c, -s * 0.26f, -s * 1.80f, s * 0.26f, -s * 1.32f, skin);
+    if (kind == 0) { // shades + dark hair
+      rect(c, -s * 0.28f, -s * 1.88f, s * 0.28f, -s * 1.68f, 0xFF1A120C);
+      rect(c, -s * 0.24f, -s * 1.64f, s * 0.24f, -s * 1.52f, 0xFF0A0A10);
+      rect(c, -s * 0.02f, -s * 1.62f, s * 0.02f, -s * 1.56f, 0xFF444450);
+    } else { // Highland Lad: tartan cap with bobble, ginger hair
+      rect(c, -s * 0.30f, -s * 1.72f, -s * 0.24f, -s * 1.44f, 0xFFD0702A);
+      rect(c, s * 0.24f, -s * 1.72f, s * 0.30f, -s * 1.44f, 0xFFD0702A);
+      rect(c, -s * 0.30f, -s * 1.90f, s * 0.30f, -s * 1.70f, 0xFF2E6B3E);
+      rect(c, -s * 0.30f, -s * 1.82f, s * 0.30f, -s * 1.78f, 0xFFC43C3C);
+      rect(c, -s * 0.06f, -s * 1.98f, s * 0.06f, -s * 1.88f, 0xFFC43C3C);
+      rect(c, -s * 0.18f, -s * 1.62f, -s * 0.10f, -s * 1.55f, 0xFF203040);
+      rect(c, s * 0.10f, -s * 1.62f, s * 0.18f, -s * 1.55f, 0xFF203040);
     }
   }
 
-  void drawKartBillboard(Canvas c, Kart k, float sx, float sy, float dist) {
-    float sc = clamp(140f / Math.max(0.04f, dist), 8f, 70f);
-    // shadow
-    paint.setColor(0x66000000);
-    c.drawOval(sx - sc * 0.55f, sy - sc * 0.12f, sx + sc * 0.55f, sy + sc * 0.12f, paint);
-    // body
-    paint.setColor(k.color);
-    c.drawRoundRect(new RectF(sx - sc * 0.45f, sy - sc * 0.55f, sx + sc * 0.45f, sy - sc * 0.05f), 6, 6, paint);
-    paint.setColor(k.accent);
-    c.drawRect(sx - sc * 0.25f, sy - sc * 0.5f, sx + sc * 0.25f, sy - sc * 0.28f, paint); // windscreen/shade
-    // wheels
-    paint.setColor(0xFF111111);
-    c.drawCircle(sx - sc * 0.4f, sy - sc * 0.1f, sc * 0.14f, paint);
-    c.drawCircle(sx + sc * 0.4f, sy - sc * 0.1f, sc * 0.14f, paint);
-    // drift sparks
-    if (k.spark == 1) { paint.setColor(0xFF4AA0FF); c.drawCircle(sx - sc * 0.5f, sy, sc * 0.1f, paint); c.drawCircle(sx + sc * 0.5f, sy, sc * 0.1f, paint); }
-    if (k.spark == 2) { paint.setColor(0xFFFF8A28); c.drawCircle(sx - sc * 0.55f, sy, sc * 0.12f, paint); c.drawCircle(sx + sc * 0.55f, sy, sc * 0.12f, paint); }
-    if (k.shield > 0) { paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3); paint.setColor(0xFFAA66FF); c.drawCircle(sx, sy - sc * 0.3f, sc * 0.6f, paint); paint.setStyle(Paint.Style.FILL); }
+  static int shade(int col, float f) {
+    int r = (int) (((col >> 16) & 255) * f), g = (int) (((col >> 8) & 255) * f), b = (int) ((col & 255) * f);
+    return 0xFF000000 | (clamp(r, 0, 255) << 16) | (clamp(g, 0, 255) << 8) | clamp(b, 0, 255);
   }
 
   void drawBox(Canvas c, float sx, float sy, float dist) {
-    float sc = clamp(90f / Math.max(0.04f, dist), 6f, 40f);
-    float spin = (SystemClock.uptimeMillis() / 200f);
-    paint.setColor(0xFFFFD24A);
-    c.save(); c.translate(sx, sy - sc); c.rotate((float) Math.toDegrees(spin));
-    c.drawRoundRect(new RectF(-sc * 0.4f, -sc * 0.4f, sc * 0.4f, sc * 0.4f), 4, 4, paint);
-    text.setTextSize(sc * 0.7f); text.setColor(0xFF222222); text.setTextAlign(Paint.Align.CENTER);
-    c.drawText("?", 0, sc * 0.22f, text);
-    c.restore();
+    float s = spriteScale(dist) * 0.012f;
+    if (s < 2f) return;
+    float bob = (float) Math.sin(SystemClock.uptimeMillis() / 180.0) * s * 0.15f;
+    float cy = sy - s * 1.3f + bob;
+    paint.setColor(0x44000000); c.drawOval(new RectF(sx - s, sy - s * 0.2f, sx + s, sy + s * 0.2f), paint);
+    float sq = 0.55f + 0.45f * Math.abs((float) Math.cos(SystemClock.uptimeMillis() / 400.0));
+    paint.setColor(0xCCFFD24A); c.drawRect(sx - s * sq, cy - s, sx + s * sq, cy + s, paint);
+    paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Math.max(1.5f, s * 0.12f)); paint.setColor(0xFFFFF4C0);
+    c.drawRect(sx - s * sq, cy - s, sx + s * sq, cy + s, paint);
+    paint.setStyle(Paint.Style.FILL);
+    if (sq > 0.7f) {
+      text.setTextAlign(Paint.Align.CENTER); text.setColor(0xFF3A2400); text.setTextSize(s * 1.5f);
+      c.drawText("?", sx, cy + s * 0.52f, text);
+    }
   }
+
   void drawThistle(Canvas c, float sx, float sy, float dist) {
-    float sc = clamp(80f / Math.max(0.04f, dist), 5f, 30f);
+    float s = spriteScale(dist) * 0.012f;
+    if (s < 2f) return;
+    rect(c, sx - s * 0.08f, sy - s * 0.9f, sx + s * 0.08f, sy, 0xFF2E7A34);
     paint.setColor(0xFF8A30C0);
-    Path p = new Path(); p.moveTo(sx, sy - sc); p.lineTo(sx - sc * 0.4f, sy); p.lineTo(sx + sc * 0.4f, sy); p.close();
-    c.drawPath(p, paint);
+    c.drawOval(new RectF(sx - s * 0.55f, sy - s * 1.5f, sx + s * 0.55f, sy - s * 0.6f), paint);
+    paint.setColor(0xFFC070F0);
+    for (int i = -2; i <= 2; i++) c.drawRect(sx + i * s * 0.18f - s * 0.04f, sy - s * 1.9f, sx + i * s * 0.18f + s * 0.04f, sy - s * 1.4f, paint);
   }
+
   void drawStone(Canvas c, float sx, float sy, float dist) {
-    float sc = clamp(80f / Math.max(0.04f, dist), 5f, 28f);
-    paint.setColor(0xFF8A8A90); c.drawOval(sx - sc * 0.5f, sy - sc * 0.3f, sx + sc * 0.5f, sy + sc * 0.15f, paint);
+    float s = spriteScale(dist) * 0.014f;
+    if (s < 2f) return;
+    paint.setColor(0x55000000); c.drawOval(new RectF(sx - s, sy - s * 0.2f, sx + s, sy + s * 0.2f), paint);
+    paint.setColor(0xFF8A8A90); c.drawOval(new RectF(sx - s * 0.9f, sy - s * 1.0f, sx + s * 0.9f, sy), paint);
+    paint.setColor(0xFFB0B0B8); c.drawOval(new RectF(sx - s * 0.35f, sy - s * 0.85f, sx + s * 0.35f, sy - s * 0.6f), paint);
+  }
+
+  void drawProp(Canvas c, int i, float sx, float sy, float fwd) {
+    float s = spriteScale(fwd) * 0.03f;
+    if (s < 1.5f || fwd < 0.045f || s > vh * 0.9f) return;
+    int kind = propKind[i];
+    paint.setColor(0x44000000); c.drawOval(new RectF(sx - s * 0.5f, sy - s * 0.1f, sx + s * 0.5f, sy + s * 0.1f), paint);
+    if (kind == 0) { // blocky pine
+      rect(c, sx - s * 0.10f, sy - s * 0.6f, sx + s * 0.10f, sy, 0xFF5A3A22);
+      paint.setColor(0xFF1E5A2C);
+      Path t = new Path(); t.moveTo(sx, sy - s * 2.2f); t.lineTo(sx - s * 0.7f, sy - s * 0.5f); t.lineTo(sx + s * 0.7f, sy - s * 0.5f); t.close(); c.drawPath(t, paint);
+      paint.setColor(0xFF2A7A3A);
+      t = new Path(); t.moveTo(sx, sy - s * 2.6f); t.lineTo(sx - s * 0.5f, sy - s * 1.3f); t.lineTo(sx + s * 0.5f, sy - s * 1.3f); t.close(); c.drawPath(t, paint);
+    } else if (kind == 1) { // lamp post
+      rect(c, sx - s * 0.06f, sy - s * 2.4f, sx + s * 0.06f, sy, 0xFF30343A);
+      rect(c, sx - s * 0.22f, sy - s * 2.55f, sx + s * 0.22f, sy - s * 2.35f, 0xFFFFF0B0);
+      rect(c, sx - s * 0.26f, sy - s * 2.62f, sx + s * 0.26f, sy - s * 2.52f, 0xFF30343A);
+    } else { // trackside board
+      rect(c, sx - s * 0.06f, sy - s * 0.6f, sx + s * 0.06f, sy, 0xFF404048);
+      rect(c, sx - s * 0.9f, sy - s * 1.25f, sx + s * 0.9f, sy - s * 0.55f, 0xFF1E3A6A);
+      for (int q = 0; q < 6; q++) rect(c, sx - s * 0.9f + q * s * 0.3f, sy - s * 1.25f, sx - s * 0.75f + q * s * 0.3f, sy - s * 0.55f, (q & 1) == 0 ? 0xFFFFFFFF : 0xFF1E3A6A);
+      rect(c, sx - s * 0.6f, sy - s * 1.05f, sx + s * 0.6f, sy - s * 0.75f, 0xFFFFD24A);
+    }
+  }
+
+  void drawGantry(Canvas c, float sx, float sy, float fwd) {
+    float s = spriteScale(fwd);
+    float half = 0.105f * s; // half road+kerb width
+    float h = 0.075f * s;
+    if (half < 4f) return;
+    float post = Math.max(2f, s * 0.006f);
+    rect(c, sx - half - post, sy - h, sx - half + post, sy, 0xFF30343C);
+    rect(c, sx + half - post, sy - h, sx + half + post, sy, 0xFF30343C);
+    float bh = s * 0.016f;
+    int cols = 16, rows = 2;
+    float cw = (half * 2 + post * 2) / cols, rh = bh / rows;
+    for (int r = 0; r < rows; r++) for (int q = 0; q < cols; q++) {
+      float x0 = sx - half - post + q * cw, y0 = sy - h - bh + r * rh;
+      rect(c, x0, y0, x0 + cw + 0.5f, y0 + rh + 0.5f, ((q + r) & 1) == 0 ? 0xFF101014 : 0xFFF4F4F4);
+    }
+    if (half > 40f) {
+      text.setTextAlign(Paint.Align.CENTER); text.setColor(0xFFFFD24A); text.setTextSize(bh * 0.9f);
+    }
   }
 
   /* ---------------- HUD / menus ---------------- */
   void drawHud(Canvas c) {
     text.setTextAlign(Paint.Align.LEFT);
     // position
-    paint.setColor(0x99000000); c.drawRoundRect(new RectF(12, 12, 120, 64), 12, 12, paint);
+    paint.setColor(0xB0000000); c.drawRoundRect(new RectF(12, 12, 150, 64), 12, 12, paint);
     text.setColor(Color.WHITE); text.setTextSize(34);
-    c.drawText(ORD[player.place], 24, 50, text);
+    c.drawText(ORD[player.place].toUpperCase() + " / 6", 24, 50, text);
+    text.setTextSize(26);
     // lap
     paint.setColor(0x99000000); c.drawRoundRect(new RectF(vw * 0.5f - 70, 12, vw * 0.5f + 70, 56), 12, 12, paint);
     text.setTextAlign(Paint.Align.CENTER); text.setTextSize(22);
@@ -842,9 +1210,9 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     c.drawText(String.format("%d:%02d.%02d", t / 6000, (t / 100) % 60, t % 100), vw - 130, 42, text);
     // item slot
     paint.setColor(0xCC000000); paint.setStyle(Paint.Style.FILL);
-    c.drawRoundRect(new RectF(vw - 90, 70, vw - 20, 140), 14, 14, paint);
+    c.drawRoundRect(new RectF(vw - 196, 68, vw - 126, 138), 14, 14, paint);
     paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(3); paint.setColor(0xFFFFD24A);
-    c.drawRoundRect(new RectF(vw - 90, 70, vw - 20, 140), 14, 14, paint);
+    c.drawRoundRect(new RectF(vw - 196, 68, vw - 126, 138), 14, 14, paint);
     paint.setStyle(Paint.Style.FILL);
     text.setTextAlign(Paint.Align.CENTER); text.setTextSize(28); text.setColor(Color.WHITE);
     String itemTxt = "—";
@@ -853,14 +1221,19 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     else if (player.item == 2) itemTxt = "●";
     else if (player.item == 3) itemTxt = "◈";
     else if (player.item == 4) itemTxt = "ϟ";
-    c.drawText(itemTxt, vw - 55, 118, text);
+    c.drawText(itemTxt, vw - 161, 116, text);
     // speed
-    text.setTextSize(18); text.setColor(0xDDFFFFFF);
     int mph = (int) (Math.abs(player.speed) * 480);
-    c.drawText(mph + " MPH", vw * 0.5f, vh - 100, text);
+    String mphS = mph + " MPH";
+    paint.setColor(0xB0000000);
+    c.drawRoundRect(new RectF(vw * 0.5f - 62, vh - 50, vw * 0.5f + 62, vh - 12), 10, 10, paint);
+    text.setTextAlign(Paint.Align.CENTER); text.setTextSize(22); text.setColor(Color.WHITE);
+    c.drawText(mphS, vw * 0.5f, vh - 23, text);
     // fps
     text.setTextAlign(Paint.Align.LEFT); text.setTextSize(14); text.setColor(0xAAFFFFFF);
-    c.drawText(String.format("%.0f", fps), 18, vh - 18, text);
+    paint.setColor(0x88000000); c.drawRoundRect(new RectF(10, vh - 36, 84, vh - 8), 8, 8, paint);
+    text.setTextAlign(Paint.Align.LEFT); text.setTextSize(16); text.setColor(0xEEFFFFFF);
+    c.drawText(String.format("%.0f FPS", fps), 18, vh - 16, text);
     // mute
     paint.setColor(0x99000000); c.drawRoundRect(btnMute, 10, 10, paint);
     text.setTextAlign(Paint.Align.CENTER); text.setTextSize(16); text.setColor(Color.WHITE);
@@ -872,7 +1245,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     float s = 110;
     float left = vw - s - 16, top = vh - s - 110;
     paint.setColor(0xA0102840); c.drawRoundRect(new RectF(left, top, left + s, top + s), 12, 12, paint);
-    paint.setStrokeWidth(2); paint.setStyle(Paint.Style.STROKE); paint.setColor(0xFF888888);
+    paint.setStrokeWidth(5); paint.setStyle(Paint.Style.STROKE); paint.setColor(0xFFE8E8E8);
     Path p = new Path();
     for (int i = 0; i <= pathN; i++) {
       float x = left + pathX[i % pathN] * s, y = top + pathY[i % pathN] * s;
@@ -893,11 +1266,22 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     paint.setColor(0x554080FF); c.drawRoundRect(btnDrift, 18, 18, paint);
     paint.setColor(0x55FFC828); c.drawRoundRect(btnItem, 18, 18, paint);
     text.setTextAlign(Paint.Align.CENTER); text.setColor(Color.WHITE); text.setTextSize(28);
-    c.drawText("<", btnL.centerX(), btnL.centerY() + 10, text);
-    c.drawText(">", btnR.centerX(), btnR.centerY() + 10, text);
+    drawArrow(c, btnL.centerX(), btnL.centerY(), -1, btnL.width() * 0.26f);
+    drawArrow(c, btnR.centerX(), btnR.centerY(), 1, btnR.width() * 0.26f);
     text.setTextSize(14); c.drawText("BRAKE", btnBrake.centerX(), btnBrake.centerY() + 5, text);
     text.setTextSize(16); c.drawText("DRIFT", btnDrift.centerX(), btnDrift.centerY() + 6, text);
     c.drawText("ITEM", btnItem.centerX(), btnItem.centerY() + 6, text);
+  }
+
+
+  void drawArrow(Canvas c, float cx, float cy, int dir, float s) {
+    paint.setStyle(Paint.Style.FILL); paint.setColor(Color.WHITE);
+    Path p = new Path();
+    p.moveTo(cx + dir * s, cy);
+    p.lineTo(cx - dir * s * 0.6f, cy - s);
+    p.lineTo(cx - dir * s * 0.6f, cy + s);
+    p.close();
+    c.drawPath(p, paint);
   }
 
   void drawCountdown(Canvas c) {
